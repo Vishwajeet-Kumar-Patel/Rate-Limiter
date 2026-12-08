@@ -23,7 +23,7 @@
         <java.version>25</java.version>
         <maven.compiler.release>${java.version}</maven.compiler.release>
         <junit.version>5.11.3</junit.version>
-        <spring-data-redis.version>3.4.1</spring-data-redis.version>
+        <spring-data-redis.version>4.2.0</spring-data-redis.version>
         <spring-boot.version>3.4.1</spring-boot.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.parameters>true</maven.compiler.parameters>
