@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: management-backend
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["management-backend:8082"]
+  - job_name: demo-application
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["demo-application:8080"]
