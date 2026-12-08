@@ -1,6 +1,6 @@
 # Distributed Rate Limiter
 
-An evolving production-oriented Java ecosystem for distributed request rate limiting.
+A pre-release Java platform for evaluating and enforcing distributed request rate limits.
 
 The project is being developed as six related capabilities:
 
@@ -11,19 +11,99 @@ The project is being developed as six related capabilities:
 5. Management dashboard
 6. Demo and operational tooling
 
-> **Current status:** The core algorithms, Redis adapter, Spring Boot starter, demo application, policy/application/environment/assignment and API-credential management APIs, basic authentication, dashboard workflows for policies, applications, environments, policy assignments, and API credential creation/revocation, local metrics instrumentation, and container/monitoring configuration are implemented. Live distributed behavior, production policy synchronization, tenant isolation, mature authentication, API-credential runtime authorization, and end-to-end infrastructure validation remain incomplete. This is not yet a production-ready release.
+> **Current status:** The core algorithms, Redis adapter, Spring Boot starter, demo application, policy/application/environment/assignment and API-credential management APIs, basic authentication, dashboard workflows for policies, applications, environments, policy assignments, and API credential creation/revocation, local metrics instrumentation, and container/monitoring configuration are implemented. Cross-instance runtime behavior has not been validated end to end. Production policy synchronization, tenant isolation, mature authentication, API-credential runtime authorization, and deployment validation remain incomplete. This is not yet a production-ready release.
+
+## Contents
+
+- [Project overview](#project-overview)
+- [Technology stack](#technology-stack)
+- [System architecture](#system-architecture)
+- [Repository structure](#repository-structure)
+- [Rate-limiting algorithms](#rate-limiting-algorithms)
+- [Implemented capabilities](#implemented-capabilities)
+- [What is not implemented yet](#what-is-not-implemented-yet)
+- [Local development](#local-development)
+- [Configuration reference](#configuration-reference)
+- [API overview](#api-overview)
+- [Testing and validation](#testing-and-validation)
+- [Design principles](#design-principles)
+- [Limitations and roadmap](#limitations-and-roadmap)
+- [Project status](#project-status)
+
+## Project Overview
+
+Distributed Rate Limiter is a Java multi-module project for evaluating and enforcing request limits in Spring applications. It provides three layers:
+
+1. A framework-independent library containing the algorithms and request/policy/decision models.
+2. A Spring Boot starter that applies limits to annotated methods and uses Redis for shared state when Redis is configured.
+3. A separate management platform for storing policies, applications, environments, assignments, and API credentials.
+
+The demo application shows how an application can consume the starter. The management platform is an early control-plane prototype: its records are stored in PostgreSQL, but policy assignments are **not yet published to or enforced by the runtime limiter**.
 
 ## Technology Stack
 
-- Java 25 (LTS)
-- Maven multi-module build
-- Spring Boot 3.4.1
-- Spring Web, AOP, Security, Data JPA, Data Redis
-- PostgreSQL 16
-- Redis 7
-- Flyway
-- JUnit 5, Mockito, Spring Boot Test
-- Docker Compose
+| Area | Technologies |
+|---|---|
+| Runtime and build | Java 25 (LTS), Maven 3.9+ |
+| Backend framework | Spring Boot 3.4.1, Spring Web, AOP, Security, Data JPA, Data Redis |
+| Runtime state | Redis 7 and Lua scripts |
+| Management persistence | PostgreSQL 16, Flyway |
+| Management UI | React 18, TypeScript, Vite |
+| Metrics and dashboards | Micrometer, Prometheus, Grafana |
+| Testing | JUnit 5, Mockito, Spring Boot Test, Vitest |
+| Local orchestration | Docker Compose |
+
+Java 25 is the configured compile and runtime target for the Java modules and Docker images. The project is still pre-release; verify library and framework compatibility in your deployment environment before adopting it.
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Runtime["Request enforcement"]
+        Client["Client request"] --> Demo["Demo or consuming Spring app"]
+        Demo --> Annotation["@RateLimited method"]
+        Annotation --> Starter["Starter and AOP interceptor"]
+        Starter --> Resolver["Resolve request key and policy"]
+        Resolver --> Core["RateLimiterAlgorithm"]
+        Core --> RedisAdapter["RedisRateLimiter"]
+        RedisAdapter --> Lua["Atomic Lua script"]
+        Lua --> Redis[("Redis shared state")]
+        Core -. "Redis is not configured" .-> Local["In-memory algorithm state"]
+        Core --> Decision{"Allowed?"}
+        Decision -->|"Yes"| Handler["Run application method"]
+        Decision -->|"No"| Response["HTTP 429 and rate-limit headers"]
+        RedisAdapter -. "Redis error" .-> Failure["Proceed if fail-open; otherwise HTTP 503"]
+    end
+
+    subgraph Management["Management platform (separate control plane)"]
+        Operator["Operator"] --> UI["React dashboard"]
+        UI --> API["Management REST API"]
+        API --> Database[("PostgreSQL")]
+    end
+
+    subgraph Observability["Metrics"]
+        Scrape["Prometheus"] -->|"scrapes"| Apps["Demo and management Actuator endpoints"]
+        Grafana["Grafana dashboards"] -->|"queries"| Scrape
+    end
+```
+
+### Runtime request flow
+
+1. A consuming Spring application adds the starter and marks a method with `@RateLimited`.
+2. The AOP interceptor builds a policy from the annotation and resolves a key. The key can be a fixed value or a SpEL expression over method arguments.
+3. The core algorithm evaluates the request. When `StringRedisTemplate` is available, auto-configuration selects the Redis adapter; otherwise, the built-in in-memory algorithms are used.
+4. The Redis adapter calls one Lua script for the selected algorithm. The script updates the bucket/window state atomically and applies a bounded key expiry.
+5. An allowed request proceeds to the application method. A rejected request is mapped to HTTP 429 with rate-limit response headers. If Redis fails, `rate-limiter.fail-open` controls whether the application method proceeds or a 503 is raised.
+
+In-memory mode is local to one application process. It is useful for standalone development, but it does not coordinate limits across multiple instances.
+
+### Management and data boundaries
+
+The dashboard calls the management REST API, which persists management records in PostgreSQL. Flyway manages the database schema. The management API uses HTTP Basic authentication for protected endpoints; registration is provided separately.
+
+The management database and runtime Redis state currently have separate responsibilities. There is no implemented publication or refresh path from saved policies/assignments to running applications, and API credentials are not yet checked on consuming requests. Do not treat the management UI as a live policy control plane.
+
+Prometheus scrapes the demo and management Actuator endpoints. Rate-limit decision counters and evaluation timers are recorded in the application process when a `MeterRegistry` is present. Central runtime analytics and request-history ingestion are not implemented.
 
 ## Repository Structure
 
@@ -41,7 +121,17 @@ distributed-rate-limiter/
 └── pom.xml                                    # Parent Maven build
 ```
 
-## Completed Functionality
+## Rate-Limiting Algorithms
+
+| Algorithm | State / behavior | Suitable when |
+|---|---|---|
+| Token Bucket | Tokens refill over time; requests consume tokens. Allows bursts up to bucket capacity. | A steady average rate with short bursts is acceptable. |
+| Weighted Sliding Window | Combines current and previous window counters using a boundary weight. It is an approximation, not an exact request log. | A smoother time-window limit is preferred without storing every request timestamp. |
+| Leaky Bucket | Tracks accumulated backlog and leaks it at a configured rate. Rejects when capacity is exceeded; it does not queue or asynchronously release requests. | Admission should constrain bursts and approximate a steady processing rate. |
+
+The same `RateLimiterAlgorithm` contract is implemented by in-memory algorithms and the Redis adapter. Policies and requests are validated in the core module. Redis scripts are intended to make each shared-state decision atomic.
+
+## Implemented Capabilities
 
 ### Rate-limiter core
 
@@ -72,6 +162,10 @@ distributed-rate-limiter/
 - Spring Data Redis adapter.
 
 The sliding-window implementation is a weighted approximation, not an exact request log. The leaky bucket is admission control; it does not queue and asynchronously release requests.
+
+### Choosing a key
+
+The key defines which requests share a quota. Use a stable identifier for the intended scope (for example, a customer or API key identifier). A fixed key shares one quota across every invocation using that annotation. A SpEL key can be used to derive a per-caller key from method arguments. If no key is provided, the method signature is used. Avoid putting secrets or raw credentials in keys; the Redis adapter hashes the composed Redis key.
 
 ### Spring Boot starter
 
@@ -256,17 +350,16 @@ The following work is still required before this project should be considered pr
 - Analytics charts backed by real runtime request data.
 - Request history.
 - Infrastructure monitoring.
-- Frontend tests and Playwright flows.
+- Browser-level Playwright end-to-end flows.
 
 ### Delivery and quality
 
 - JMH benchmarks.
 - k6 or Gatling load tests.
 - JaCoCo coverage thresholds.
-- CI workflow.
 - Dependency and CVE scanning.
 - Release packaging and Maven publication.
-- Complete user, operator, and contributor documentation.
+- Release-ready user, operator, and contributor documentation.
 
 ## Local Development
 
@@ -275,12 +368,13 @@ The following work is still required before this project should be considered pr
 - JDK 25 (LTS)
 - Maven 3.9+
 - Docker Desktop with the Linux engine enabled
+- Node.js 20+ and npm (only needed to run the dashboard outside Docker)
 
 ### Start infrastructure
 
 ```powershell
 Copy-Item .env.example .env
-# Edit .env and set GRAFANA_ADMIN_PASSWORD to a strong local value.
+# Edit .env and set GRAFANA_ADMIN_PASSWORD to a strong local-only value.
 docker compose up --build -d
 ```
 
@@ -291,28 +385,45 @@ This starts:
 | Redis | `localhost:6379` | None |
 | PostgreSQL | `localhost:5432` | Database/user/password: `rate_limiter` |
 | Management API | `localhost:8082` | HTTP Basic |
-| Dashboard | `localhost:3000` | HTTP Basic account registration |
+| Dashboard | `localhost:3000` | Register an account, then sign in |
 | Demo API | `localhost:8080` | None |
 | Prometheus | `localhost:9090` | None |
 | Grafana | `localhost:3001` | `admin` / `GRAFANA_ADMIN_PASSWORD` |
 
 These credentials are for local development only and must be replaced in deployed environments.
 
+To stop the containers while preserving database and monitoring data:
+
+```powershell
+docker compose down
+```
+
+To also delete the named local data volumes (this deletes the local database and metrics data):
+
+```powershell
+docker compose down -v
+```
+
 ### Build and test
 
 ```powershell
-mvn test
+mvn verify
 ```
 
-Build without tests:
+Build without running tests:
 
 ```powershell
-mvn package -DskipTests
+mvn -DskipTests package
 ```
+
+The root Maven project builds the core, Redis adapter, Spring Boot autoconfigure/starter, demo application, and management backend in dependency order.
 
 ### Run the demo application
 
+Install the reactor artifacts into your local Maven repository so the demo can resolve the starter modules. Start Redis first, for example with `docker compose up -d redis`, then run:
+
 ```powershell
+mvn -DskipTests install
 mvn -pl demo-application spring-boot:run
 ```
 
@@ -324,6 +435,8 @@ http://localhost:8080/api/limited
 
 ### Run the management backend
 
+Start PostgreSQL first (the full Compose setup above is also an option), then run:
+
 ```powershell
 mvn -pl management-backend spring-boot:run
 ```
@@ -332,6 +445,8 @@ The management backend listens on port `8082`. Registration is available at `POS
 
 ### Run the dashboard locally
 
+Start PostgreSQL and the management backend first. The backend must be reachable at `localhost:8082`.
+
 ```powershell
 npm --prefix management-frontend ci
 npm --prefix management-frontend run dev
@@ -339,16 +454,47 @@ npm --prefix management-frontend run dev
 
 The Vite server proxies `/api` requests to the management backend.
 
-Configuration can be overridden with:
+## Configuration Reference
 
-```text
-DB_URL
-DB_USERNAME
-DB_PASSWORD
-SERVER_PORT
-```
+Configuration is supplied through Spring properties and environment variables:
 
-## Testing Status
+| Setting | Default | Used by | Purpose |
+|---|---|---|---|
+| `rate-limiter.enabled` | `true` | Starter | Enables the rate-limiter auto-configuration. |
+| `rate-limiter.fail-open` | `true` | Starter | On Redis data-access failures, proceed when true; otherwise return a backend-unavailable error (HTTP 503). |
+| `rate-limiter.key-prefix` | `rl:` | Starter | Prefix for generated Redis rate-limit keys. |
+| `REDIS_HOST` | `localhost` | Demo | Redis hostname. |
+| `REDIS_PORT` | `6379` | Demo | Redis port. |
+| `DB_URL` | `jdbc:postgresql://localhost:5432/rate_limiter` | Management backend | PostgreSQL JDBC URL. |
+| `DB_USERNAME` | `rate_limiter` | Management backend | PostgreSQL username. |
+| `DB_PASSWORD` | `rate_limiter` | Management backend | PostgreSQL password. |
+| `SERVER_PORT` | `8080` (demo), `8082` (management) | Java apps | HTTP listen port for the selected application. |
+| `INITIAL_ADMIN_EMAIL` | unset | Management backend | Optional email for bootstrapping an administrator. |
+| `INITIAL_ADMIN_PASSWORD` | unset | Management backend | Optional password for the initial administrator. |
+| `GRAFANA_ADMIN_PASSWORD` | required by Compose | Grafana | Local Grafana administrator password. Set in `.env`. |
+
+Use environment variables or a local, untracked `.env` file for credentials. Do not commit real passwords or production secrets.
+The demo overrides the starter's default Redis key prefix with `demo:rl:`.
+
+## API Overview
+
+The demo application exposes `GET /api/limited` on port 8080.
+
+The management API listens on port 8082. Its current routes include:
+
+| Resource | Routes |
+|---|---|
+| Authentication | `POST /api/v1/auth/register` |
+| Policies | `GET/POST /api/v1/policies`, `GET/PUT/DELETE /api/v1/policies/{id}` |
+| Applications | `GET/POST /api/v1/applications` |
+| Environments | `GET/POST /api/v1/applications/{id}/environments` |
+| Assignments | `GET/POST /api/v1/applications/{applicationId}/assignments`, `DELETE /api/v1/applications/{applicationId}/assignments/{assignmentId}` |
+| API credentials | `GET/POST /api/v1/applications/{id}/credentials`, `POST /api/v1/applications/{id}/credentials/{credentialId}/revoke` |
+| Health and metrics | `/actuator/health`, `/actuator/metrics`, `/actuator/prometheus` |
+
+Protected management endpoints use HTTP Basic authentication. Registration creates an operator account; an initial administrator can be bootstrapped with `INITIAL_ADMIN_EMAIL` and `INITIAL_ADMIN_PASSWORD`. Newly created API credential secrets are returned once and stored as BCrypt hashes, but those credentials are not currently used to authorize runtime requests.
+
+## Testing and Validation
 
 The current tests cover:
 
@@ -364,16 +510,16 @@ The current tests cover:
 - Frontend sign-in, policy assignment and credential workflows, TypeScript production build, and dependency audit.
 - Compilation of all Maven modules.
 
-Run Java and frontend verification:
+Run Java verification and frontend checks from the repository root:
 
-```text
-mvn -q test
+```powershell
+mvn verify
 npm --prefix management-frontend test
 npm --prefix management-frontend run build
 npm --prefix management-frontend audit
 ```
 
-The frontend dependency audit is clean at the current lockfile. Runtime Redis/PostgreSQL behavior, Docker image builds, and end-to-end HTTP validation require a running Docker engine and have not yet been verified in this environment.
+Runtime Redis/PostgreSQL behavior, Docker image builds, and end-to-end HTTP validation require a running Docker engine. The configured CI workflow runs the Maven reactor tests, frontend checks, and Docker Compose configuration validation.
 
 ## Design Principles
 
@@ -387,17 +533,15 @@ The frontend dependency audit is clean at the current lockfile. Runtime Redis/Po
 - Never log passwords, tokens, credentials, or raw secrets.
 - Prefer deterministic tests before integration and load tests.
 
-## Planned Roadmap
+## Limitations and Roadmap
 
 1. Add Redis/Testcontainers integration tests.
 2. Connect policy assignments to versioned Redis policy snapshots and runtime refresh.
 3. Enforce tenant ownership and application-scoped API credential authorization.
-4. Add credential creation/revocation workflows to the dashboard.
-5. Add authentication/session lifecycle and complete RBAC.
-6. Connect runtime metrics to dashboard analytics and monitoring.
-7. Add Testcontainers and multi-instance end-to-end tests.
-8. Add JMH and load-test suites.
-9. Run container, migration, and security validations; complete release packaging and Maven publication.
+4. Complete authentication/session lifecycle and role-based access control.
+5. Connect runtime metrics to dashboard analytics and monitoring.
+6. Add multi-instance end-to-end, JMH, and load-test suites.
+7. Complete container, migration, and security validation; prepare release packaging and Maven publication.
 
 ## Project Status
 
