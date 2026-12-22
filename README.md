@@ -519,7 +519,68 @@ npm --prefix management-frontend run build
 npm --prefix management-frontend audit
 ```
 
-Runtime Redis/PostgreSQL behavior, Docker image builds, and end-to-end HTTP validation require a running Docker engine. The configured CI workflow runs the Maven reactor tests, frontend checks, and Docker Compose configuration validation.
+Docker image builds and Compose-based integration require a running Docker engine. Browser tests can run against a separately started backend and database; this local validation used an isolated PostgreSQL instance and a local Redis service. The configured CI workflow runs the Maven reactor tests, frontend checks, and Docker Compose configuration validation.
+
+### Latest local validation (2026-12-22)
+
+| Check | Result |
+|---|---|
+| Java reactor | `mvn clean verify -Dmaven.compiler.release=23` passed: 21 tests, 0 failures/errors. The configured target is Java 25, but this machine only has JDK 23, so the compiler release was temporarily lowered for this check. |
+| Frontend unit tests | `npm --prefix management-frontend test` passed: 2 tests. |
+| Frontend production build | `npm --prefix management-frontend run build` passed. |
+| Browser UI flows | `npm --prefix management-frontend run test:e2e` passed: 3 flows against the management API and a temporary PostgreSQL 17 database. |
+| Dependency audit | `npm --prefix management-frontend audit` reports 2 high-severity findings in `jsdom` / transitive `parse5`; it exits non-zero. |
+| Compose configuration | `docker compose config --quiet` passed. Container builds/startup were not run because the Docker daemon is unavailable. |
+
+Two runtime issues remain outside the passing management UI flows:
+
+- The normal management backend startup fails to parse [application.yml](./management-backend/src/main/resources/application.yml) because its top-level `management` key is duplicated. For this validation only, the server was started with an external configuration override and an isolated local database; the source configuration was not changed.
+- The demo endpoint `GET /api/limited` currently returns HTTP 500. The request fails in [RateLimiterAspect](./rate-limiter-spring-boot-autoconfigure/src/main/java/com/distributedratelimiter/spring/RateLimiterAspect.java) with an AspectJ advice argument-binding error, so the runtime rate-limit response behavior is not currently verified.
+
+See [runtime-validation-report.md](./runtime-validation-report.md) for the full run results and environment details.
+
+### Browser tests
+
+The Playwright tests exercise registration/sign-in, policy lifecycle, and the application/environment/assignment/credential workflow against a running backend and database. They create uniquely named test records and accounts.
+
+Start the backend and frontend using the setup above, then run:
+
+```powershell
+npm --prefix management-frontend run test:e2e
+```
+
+By default, Playwright uses the dashboard at `http://localhost:5173`. Override it with `PLAYWRIGHT_BASE_URL` when using a different frontend address. Browser test output is written to ignored `playwright-report/` and `test-results/` directories.
+
+## Manual UI Acceptance Checklist
+
+Open `http://localhost:5173` in a browser while the management backend is available at `http://localhost:8082`. Use a unique email address and a password of at least 12 characters for registration. The expected behavior below describes the current implementation; it is not a claim that unfinished capabilities are available.
+
+| Test | Steps | Expected result |
+|---|---|---|
+| Register an operator | On the sign-in page choose **Create an account**; enter a new valid email and a password of at least 12 characters; submit. | Registration succeeds and opens **Overview**. The account is assigned the operator role. |
+| Registration validation | Try a password shorter than 12 characters, then try registering the same email twice. | The browser prevents a too-short password submission; duplicate/invalid registration shows an error and does not sign in. |
+| Sign-in and sign-out | Sign out using the account control. If account creation is still selected, choose **Already registered? Sign in**. Sign in with the registered credentials, then repeat using an incorrect password. | Correct credentials return to Overview. Incorrect credentials remain on the sign-in page and show “Could not sign in”. Sign-out clears the in-memory credentials. |
+| Overview and empty state | Inspect the summary cards and inventory before creating records. | Counts reflect saved applications and active policies. Runtime metrics show `—` / **Not yet integrated**; analytics are not live yet. |
+| Create a policy | Open **Policies** → **New policy**. Enter a unique name, choose each of Token bucket, Weighted sliding window, and Leaky bucket in separate runs, fill valid positive values, and submit. | Each policy appears in the list as active with its algorithm, limit/window, capacity, and initial version. A success toast appears. |
+| Reject a duplicate policy | Try creating a second policy with the same name (case-insensitive). | The policy is not duplicated; the form shows a save error. |
+| Filter and archive a policy | Filter by the new policy name; choose **Archive**. | The filtered row is the matching policy. After archiving, its status reads archived and the Archive button is disabled. The archived policy remains visible in the list. |
+| Register an application | Open **Applications** → **Register application**. Enter a unique application name and valid owner email. | The application appears in the registered-applications table with active status and the owner email. |
+| Add an environment | For the application choose **Environments**. Add a unique environment name such as `staging`, then try adding the same name again. | The environment appears in the modal with active status. The duplicate is rejected with an error; only one environment with that name is listed. |
+| Assign a policy | In the same modal choose an active policy and environment, enter an endpoint pattern such as `/api/orders/**`, a key strategy such as `API_KEY`, then choose **Assign policy**. | The assignment appears with its policy, endpoint pattern, environment, and key strategy. The `All environments` option is also available. |
+| Remove an assignment | Choose **Remove** next to the assignment. | The assignment disappears after the list refreshes. This changes management data only; it does not currently configure runtime enforcement. |
+| Create an API credential | For an application choose **Credentials**. Enter a name and choose **Create**. | A one-time secret is displayed. Copy it now if needed. The credential is listed as active with a shortened prefix, not its full secret. |
+| Dismiss and revoke a credential | Dismiss the one-time secret, then choose **Revoke** for the credential. | The secret is no longer displayed or retrievable from the UI. The record changes to revoked and the Revoke button disappears. |
+| Refresh persistence | Reload the page and sign back in. Reopen Policies and Applications. | Created policies, applications, and their management records remain listed because they are stored in PostgreSQL. The dashboard does not retain the password across reloads. |
+| Unavailable areas | Inspect **Analytics** and **Infrastructure** in the sidebar and the Runtime metrics card. | These areas are visibly unavailable/not integrated; no runtime charts or infrastructure monitoring should be expected yet. |
+| Demo rate-limit smoke test (separate from the dashboard) | Open `http://localhost:8080/api/limited` four times in quick succession. | Ideally, the first three calls return HTTP 200 with `{"status":"allowed","value":"ok"}` and the next returns HTTP 429 with rate-limit headers. **Current known failure:** this endpoint returns HTTP 500 because of the AOP advice argument-binding issue listed above. |
+
+### Expected UI test data and cleanup
+
+- Use unique policy, application, environment, and credential names so runs do not collide with previous data.
+- Archive test policies, remove assignments, and revoke test credentials after testing. There is currently no application-delete or environment-delete UI.
+- Test accounts and management records are stored in the database; use a local test database rather than production data.
+- Never share a real API credential secret or reuse a production password in screenshots or test notes.
+- This demo endpoint is separate from the management UI: assigned management policies are not connected to runtime enforcement yet. The expected rate-limit behavior and the current HTTP 500 blocker are listed in the checklist above.
 
 ## Design Principles
 
